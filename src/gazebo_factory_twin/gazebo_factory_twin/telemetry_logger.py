@@ -33,6 +33,8 @@ class TelemetryLogger(Node):
             "machine_id",
             "state",
             "power_kw",
+            "voltage_v",
+            "current_a",
             "energy_kwh",
             "load_percent",
             "temperature_c",
@@ -329,6 +331,18 @@ class TelemetryLogger(Node):
                     data.get(
                         "power_kw",
                         0.0,
+                    ),
+
+                "voltage_v":
+                    data.get(
+                        "voltage_v",
+                        data.get("voltage", ""),
+                    ),
+
+                "current_a":
+                    data.get(
+                        "current_a",
+                        data.get("current", ""),
                     ),
 
                 "energy_kwh":

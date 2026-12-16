@@ -58,19 +58,14 @@ class AIEngineNode(Node):
         self.optimization_output = self.ai_dir / "optimization_output.csv"
         self.control_safety_output = self.ai_dir / "control_safety_output.csv"
 
-        self.venv_python = (
-            self.project_dir
-            / "dashboard"
-            / "backend"
-            / ".venv"
-            / "bin"
-            / "python3"
+        python_candidates = (
+            self.project_dir / "dashboard" / "backend" / ".venv" / "bin" / "python3",
+            self.project_dir / ".venv" / "bin" / "python3",
+            self.project_dir / ".venv" / "bin" / "python",
         )
-
-        self.python = (
-            str(self.venv_python)
-            if self.venv_python.exists()
-            else sys.executable
+        self.python = next(
+            (str(candidate) for candidate in python_candidates if candidate.exists()),
+            sys.executable,
         )
 
         # machine_id -> {"target_kw": float, "applied_at": epoch}

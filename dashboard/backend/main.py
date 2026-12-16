@@ -18,7 +18,7 @@ from pydantic import BaseModel
 # PROJECT PATHS
 # ============================================================
 
-PROJECT_ROOT = Path.home() / "INDUS_TWIN"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 DATA_DIR = PROJECT_ROOT / "data"
 
@@ -47,6 +47,9 @@ AI_DIR = PROJECT_ROOT / "ai_engine"
 ANOMALY_FILE = AI_DIR / "anomaly_output.csv"
 MAINTENANCE_OUTPUT_FILE = (
     AI_DIR / "maintenance_output.csv"
+)
+HEALTH_SCORE_FILE = (
+    AI_DIR / "machine_health_output.csv"
 )
 FORECAST_FILE = (
     AI_DIR / "forecast_output.csv"
@@ -968,6 +971,10 @@ def machines():
         MAINTENANCE_OUTPUT_FILE
     )
 
+    health_scores = read_csv_file(
+        HEALTH_SCORE_FILE
+    )
+
     flexibility = read_csv_file(
         FLEXIBILITY_FILE
     )
@@ -982,6 +989,10 @@ def machines():
 
     latest_maintenance = latest_per_machine(
         maintenance
+    )
+
+    latest_health_scores = latest_per_machine(
+        health_scores
     )
 
     # --------------------------------------------------------
@@ -1110,6 +1121,39 @@ def machines():
                 "",
                 "_maintenance",
             ),
+        )
+
+    # --------------------------------------------------------
+    # Dual-model machine health
+    # --------------------------------------------------------
+
+    if not latest_health_scores.empty:
+
+        columns = [
+            "machine_id",
+            "fused_health_risk_score",
+            "fused_health_label",
+            "vibration_anomaly_score",
+            "maintenance_model_score",
+            "maintenance_probability",
+            "predicted_vibration_mm_s",
+            "vibration_residual_mm_s",
+            "maintenance_review_recommended",
+        ]
+
+        columns = [
+            column
+            for column in columns
+            if column
+            in latest_health_scores.columns
+        ]
+
+        machines_df = machines_df.merge(
+            latest_health_scores[
+                columns
+            ],
+            on="machine_id",
+            how="left",
         )
 
     # --------------------------------------------------------
@@ -1513,6 +1557,35 @@ def maintenance_health(
     latest = latest_per_machine(
         df
     )
+
+    dual_model = latest_per_machine(
+        read_csv_file(HEALTH_SCORE_FILE)
+    )
+
+    if machine_id and not dual_model.empty:
+        dual_model = dual_model[
+            dual_model["machine_id"].astype(str) == machine_id
+        ]
+
+    if not latest.empty and not dual_model.empty:
+        score_columns = [
+            "machine_id",
+            "fused_health_risk_score",
+            "fused_health_label",
+            "vibration_anomaly_score",
+            "maintenance_model_score",
+            "maintenance_probability",
+            "predicted_vibration_mm_s",
+            "vibration_residual_mm_s",
+        ]
+        score_columns = [
+            column for column in score_columns if column in dual_model.columns
+        ]
+        latest = latest.merge(
+            dual_model[score_columns],
+            on="machine_id",
+            how="left",
+        )
 
     return {
         "count":
@@ -2571,15 +2644,23 @@ def _efficiency_bucket_data(
     dividing energy collected across large telemetry gaps by output from a
     much shorter production window.
     """
-    bucket_seconds = int(bucket_minutes) * 60
-    bucket_hours = float(bucket_minutes) / 60.0
+    bucket_minutes = max(1, int(bucket_minutes))
+    expected_buckets = max(1, int((hours * 60) / bucket_minutes))
+    bucket_seconds = bucket_minutes * 60
+    bucket_hours = bucket_minutes / 60.0
 
     # ---------------------------
     # Telemetry buckets
     # ---------------------------
     t = telemetry.copy()
     if t.empty or "timestamp" not in t.columns or "machine_id" not in t.columns:
-        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), 0
+        return (
+            pd.DataFrame(),
+            pd.DataFrame(),
+            pd.DataFrame(),
+            pd.DataFrame(),
+            expected_buckets,
+        )
 
     t["_timestamp"] = pd.to_numeric(t["timestamp"], errors="coerce")
     t = t.dropna(subset=["_timestamp"])
@@ -2588,7 +2669,13 @@ def _efficiency_bucket_data(
         t = t[t["machine_id"].astype(str) == str(machine_id)]
 
     if t.empty:
-        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), 0
+        return (
+            pd.DataFrame(),
+            pd.DataFrame(),
+            pd.DataFrame(),
+            pd.DataFrame(),
+            expected_buckets,
+        )
 
     t["_power_kw"] = pd.to_numeric(
         t.get("power_kw", pd.Series(0.0, index=t.index)),
@@ -2675,11 +2762,6 @@ def _efficiency_bucket_data(
                 production_buckets=("bucket_timestamp", "nunique"),
             )
         )
-
-    expected_buckets = max(
-        1,
-        int((hours * 60) / bucket_minutes),
-    )
 
     return (
         telemetry_machine,

@@ -35,6 +35,10 @@ PYTHON = sys.executable
 #          ↓
 # Maintenance
 #          ↓
+# Vibration / Predictive Maintenance Models
+#          ↓
+# Dual-Model Health Score Fusion
+#          ↓
 # Production Impact
 #          ↓
 # Flexibility
@@ -58,12 +62,24 @@ STEPS = [
         BASE_DIR / "anomaly.py"
     ),
     (
+        "Vibration Intelligence",
+        BASE_DIR / "vibration_intelligence.py"
+    ),
+    (
         "Forecasting",
         BASE_DIR / "forecasting.py"
     ),
     (
         "Maintenance Risk",
         BASE_DIR / "maintenance.py"
+    ),
+    (
+        "Predictive Maintenance Model",
+        BASE_DIR / "predictive_maintenance.py"
+    ),
+    (
+        "Machine Health Score Fusion",
+        BASE_DIR / "health_score_fusion.py"
     ),
     (
         "Production Impact",

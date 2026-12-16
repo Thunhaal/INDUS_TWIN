@@ -45,7 +45,7 @@ import {
 } from "recharts";
 import "./index.css";
 
-const API = "https://electro-accommodations-brave-algebra.trycloudflare.com";
+const API = "http://127.0.0.1:8000";
 
 const NAV = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
@@ -136,10 +136,11 @@ function stateClass(value) {
 }
 
 function healthClass(machine) {
+  const fused = clean(machine?.fused_health_label).toUpperCase();
   const anomaly = clean(machine?.anomaly_type);
   const maintenance = clean(machine?.maintenance_label);
-  if (anomaly.includes("SEVERE") || maintenance === "CRITICAL" || maintenance === "HIGH") return "critical";
-  if (anomaly !== "NORMAL" || maintenance === "MEDIUM") return "warning";
+  if (fused === "CRITICAL" || fused === "HIGH" || anomaly.includes("SEVERE") || maintenance === "CRITICAL" || maintenance === "HIGH") return "critical";
+  if (fused === "MEDIUM" || anomaly !== "NORMAL" || maintenance === "MEDIUM") return "warning";
   return "normal";
 }
 
@@ -273,7 +274,7 @@ function MachinePanel({ machine, detail, close }) {
           <Shield size={20} />
           <div>
             <span>AI HEALTH</span>
-            <strong>{clean(machine.maintenance_label || "NORMAL")}</strong>
+            <strong>{clean(machine.fused_health_label || machine.maintenance_label || "NORMAL")}</strong>
           </div>
           <Status value={machine.state} compact />
         </div>
@@ -293,6 +294,9 @@ function MachinePanel({ machine, detail, close }) {
         <section className="drawer-section">
           <div className="drawer-title"><span>AI DECISION</span><Bot size={14} /></div>
           <div className="signal-list">
+            <Signal label="DUAL-MODEL HEALTH RISK" value={`${number(Number(machine.fused_health_risk_score || 0) * 100, 1)} %`} />
+            <Signal label="NEXT 60S MAINTENANCE RISK" value={`${number(Number(machine.maintenance_probability || 0) * 100, 1)} %`} />
+            <Signal label="VIBRATION RESIDUAL" value={`${number(machine.vibration_residual_mm_s, 3)} mm/s`} />
             <Signal label="ANOMALY" value={clean(machine.anomaly_type || "NORMAL")} />
             <Signal label="MAINTENANCE RISK" value={`${number(Number(machine.maintenance_risk || 0) * 100, 1)} %`} />
             <Signal label="REASON" value={clean(machine.maintenance_reason || "NORMAL")} />
@@ -668,8 +672,8 @@ function AnalyticsPage({ data, production, efficiency, energyRange, setEnergyRan
           <div className="panel-head"><div><div className="eyebrow">MACHINE HEALTH</div><h2>Maintenance Risk Map</h2></div></div>
           <div className="health-grid">
             {machines.map((machine) => {
-              const risk = Math.min(100, Number(machine.maintenance_risk || 0) * 100);
-              return <div className={`risk-card ${healthClass(machine)}`} key={machine.machine_id}><div><strong>{machine.machine_id}</strong><span>{number(risk, 0)}%</span></div><div className="risk-track"><i style={{ width: `${risk}%` }} /></div><small>{clean(machine.maintenance_label || machine.anomaly_type)}</small></div>;
+              const risk = Math.min(100, Number(machine.fused_health_risk_score ?? machine.maintenance_risk ?? 0) * 100);
+              return <div className={`risk-card ${healthClass(machine)}`} key={machine.machine_id}><div><strong>{machine.machine_id}</strong><span>{number(risk, 0)}%</span></div><div className="risk-track"><i style={{ width: `${risk}%` }} /></div><small>{clean(machine.fused_health_label || machine.maintenance_label || machine.anomaly_type)}</small></div>;
             })}
           </div>
         </section>
@@ -695,6 +699,9 @@ function MaintenancePage({ data, refresh }) {
   const machines = data?.machines?.machines || [];
   const events = data?.maintenance?.events || [];
   const [busy, setBusy] = useState(null);
+  const percentValue = (value) => value == null || value === ""
+    ? "—"
+    : `${number(Number(value) * 100, 1)}%`;
   async function updateEvent(eventId, status) {
     setBusy(eventId);
     try {
@@ -722,8 +729,8 @@ function MaintenancePage({ data, refresh }) {
           <div className="panel-head"><div><div className="eyebrow">AI HEALTH</div><h2>Machine Risk Overview</h2></div><Status value={`${flagged.length} SIGNALS`} /></div>
           <div className="health-list">
             {machines.map((machine) => {
-              const risk = Math.min(100, Number(machine.maintenance_risk || 0) * 100);
-              return <div className="health-list-row" key={machine.machine_id}><div><strong>{machine.machine_id}</strong><span>{clean(machine.maintenance_reason || "NORMAL")}</span></div><div className="risk-track"><i className={healthClass(machine)} style={{ width: `${risk}%` }} /></div><b>{number(risk, 0)}%</b></div>;
+              const risk = Math.min(100, Number(machine.fused_health_risk_score ?? machine.maintenance_risk ?? 0) * 100);
+              return <div className="health-list-row" key={machine.machine_id}><div><strong>{machine.machine_id}</strong><span>{clean(machine.fused_health_label || machine.maintenance_reason || "NORMAL")}</span></div><div className="risk-track"><i className={healthClass(machine)} style={{ width: `${risk}%` }} /></div><b>{number(risk, 0)}%</b></div>;
             })}
           </div>
         </section>
@@ -734,6 +741,47 @@ function MaintenancePage({ data, refresh }) {
           <div className="workflow"><WorkflowStep label="SUBMITTED" /><ChevronRight size={15} /><WorkflowStep label="ONGOING" /><ChevronRight size={15} /><WorkflowStep label="COMPLETED" /></div>
         </section>
       </div>
+
+      <section className="panel dual-model-panel">
+        <div className="panel-head">
+          <div><div className="eyebrow">HOW MACHINE LEARNING IS USED</div><h2>Dual-Model Health Assessment</h2></div>
+          <span className="small-help">Two independently trained Random Forest models</span>
+        </div>
+        <div className="dual-model-cards">
+          <article className="dual-model-card">
+            <span className="model-tag">MODEL 01 · REGRESSION</span>
+            <h3>Vibration intelligence</h3>
+            <p>Predicts normal vibration for each machine from its identity, state, temperature and available operating signals.</p>
+            <strong>Residual = measured vibration − predicted vibration</strong>
+            <small>Positive residuals raise the vibration anomaly score.</small>
+          </article>
+          <article className="dual-model-card">
+            <span className="model-tag">MODEL 02 · CLASSIFICATION</span>
+            <h3>Predictive maintenance</h3>
+            <p>Uses sensor readings and rolling trends to estimate the chance of a fault or maintenance state in the next 60 seconds.</p>
+            <strong>Output: next-60-second maintenance probability</strong>
+            <small>Training labels come from the existing fault and maintenance telemetry.</small>
+          </article>
+        </div>
+        <div className="model-fusion-note">
+          <div><span className="model-tag">FINAL SCORE · 50 / 50 FUSION</span><strong>Health risk = (vibration anomaly score + maintenance probability) ÷ 2</strong></div>
+          <span>LOW &lt; 15% · MEDIUM 15–40% · HIGH 40–70% · CRITICAL ≥ 70%</span>
+        </div>
+        <div className="model-data-note">The current experiment telemetry has no voltage/current readings. Those features are used when real values are published; none are fabricated.</div>
+        <div className="model-output-heading"><strong>Latest model output by machine</strong><span>Scores are shown as percentages; residual is in mm/s.</span></div>
+        <div className="model-output-scroll">
+          <div className="model-output-grid model-output-head"><span>MACHINE</span><span>VIBRATION RESIDUAL</span><span>VIBRATION SCORE</span><span>60S MAINTENANCE</span><span>FUSED HEALTH RISK</span></div>
+          {machines.map((machine) => (
+            <div className="model-output-grid model-output-row" key={machine.machine_id}>
+              <strong>{machine.machine_id}</strong>
+              <span>{machine.vibration_residual_mm_s == null ? "—" : `${number(machine.vibration_residual_mm_s, 3)} mm/s`}</span>
+              <span>{percentValue(machine.vibration_anomaly_score)}</span>
+              <span>{percentValue(machine.maintenance_probability)}</span>
+              <b>{percentValue(machine.fused_health_risk_score)} · {clean(machine.fused_health_label || "UNKNOWN")}</b>
+            </div>
+          ))}
+        </div>
+      </section>
 
       <section className="panel maintenance-table-panel">
         <div className="table-head"><span>EVENT</span><span>MACHINE</span><span>CONDITION</span><span>SEVERITY</span><span>STATUS</span></div>
@@ -1311,7 +1359,10 @@ function ScenariosPage({ data, controlStatus, onScenario, busyScenario, message 
 }
 
 function App() {
-  const [page, setPage] = useState("overview");
+  const [page, setPage] = useState(() => {
+    const requestedPage = new URLSearchParams(window.location.search).get("page");
+    return NAV.some((item) => item.id === requestedPage) ? requestedPage : "overview";
+  });
   const [data, setData] = useState(null);
   const [energy12, setEnergy12] = useState(null);
   const [energy24, setEnergy24] = useState(null);

@@ -87,6 +87,19 @@ The platform then connects this information to the AI pipeline and dashboard.
 
 # 2. Main Features
 
+## Dual-Model Machine Health and Predictive Maintenance
+
+The AI pipeline trains two independent Random Forest models and fuses their normalized scores per machine.
+
+- `ai_engine/vibration_intelligence.py` predicts expected vibration from machine identity, operating state, temperature, and available electrical/operating features. It reports actual-minus-predicted residuals, positive-residual alerts, per-machine Pearson and Spearman correlations, and eight-sample rolling vibration statistics and trend.
+- `ai_engine/predictive_maintenance.py` predicts whether a fault or maintenance state will occur within the next six telemetry snapshots (60 seconds at the current 10-second logger interval). It uses sensor values and rolling sensor history, and trains separately from the vibration regressor.
+- `ai_engine/health_score_fusion.py` averages the vibration anomaly score and maintenance probability with equal weights. Its output is `ai_engine/machine_health_output.csv`, which the existing machine and maintenance views expose.
+- Model artifacts are saved under `ai_engine/models/`. Run `python ai_engine/run_pipeline.py` to train on first use and score telemetry. To refresh a model later, run its script with `--retrain`, then run `python ai_engine/health_score_fusion.py` to refresh the combined output.
+
+The live telemetry logger and checked-in experiment CSVs currently have no voltage or current readings. The logger accepts `voltage_v`/`voltage` and `current_a`/`current` when the ROS publisher provides real sensor values; absent measurements are left empty, never synthesized. The models use the other available power, load, temperature, RPM, production-rate, and state fields.
+
+Training excludes rows labeled as faulted, anomalous, or in maintenance from the normal-vibration model. The maintenance classifier learns from the existing fault and maintenance labels. The current `normal` and `grid_stress` telemetry files share 11,808 machine/timestamp observations, so the evaluator marks them as non-independent and does not report them as independent-run validation. Labeled anomaly-injection rows are still reported separately.
+
 ## Factory Digital Twin
 
 The ROS 2 factory twin models the lifecycle of all seven machines.

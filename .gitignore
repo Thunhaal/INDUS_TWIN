@@ -159,3 +159,9 @@ htmlcov/
 *.sqlite
 *.sqlite3
 *.db
+
+ai_engine/models/
+ai_engine/vibration_machine_analysis.csv
+ai_engine/vibration_model_report.json
+ai_engine/predictive_maintenance_report.json
+ai_engine/health_score_fusion_report.json
