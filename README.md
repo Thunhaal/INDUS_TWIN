@@ -483,6 +483,7 @@ The backend exposes APIs for dashboard data including:
 - Analytics
 - What-If simulation
 - Control/scenario operations
+- Per-machine diagnosis and health-history data for the machine detail drawer
 
 ---
 
@@ -510,12 +511,16 @@ dashboard/frontend/
 
 The frontend communicates with the FastAPI backend.
 
+On Research Runs, the Gazebo camera Focus action remains available on each machine card. Double-click a card, or use its Details button, to open the selected machine's diagnostic drawer with its reported fault or anomaly cause, supporting telemetry, and health trend.
+
 Start the dashboard:
 
 ```bash
 cd ~/INDUS_TWIN/dashboard/frontend
 npm run dev -- --host 0.0.0.0
 ```
+
+Vite 8 requires Node 20.19+ or Node 22.12+. The system Node 18 runtime in this checkout cannot start the installed frontend toolchain.
 
 Dashboard address:
 
@@ -546,10 +551,10 @@ src/gazebo_factory_twin/
 └── setup.cfg
 ```
 
-The factory launch file is:
+The combined Gazebo + ROS 2 launch file is:
 
 ```text
-indus_twin.launch.py
+factory_system.launch.py
 ```
 
 Launch the factory:
@@ -558,10 +563,25 @@ Launch the factory:
 cd ~/INDUS_TWIN
 
 source /opt/ros/jazzy/setup.bash
-source ~/INDUS_TWIN/install/setup.bash
+source install/setup.bash
 
-ros2 launch gazebo_factory_twin indus_twin.launch.py
+ros2 launch gazebo_factory_twin factory_system.launch.py
 ```
+
+Run the command from the repository root. The launch starts Gazebo with `worlds/factory_floor.sdf`, the ROS factory node and telemetry/production/grid/scenario/AI loggers. It sets `INDUS_TWIN_ROOT` to the current checkout, so the logger CSVs update the same files read by FastAPI. The dashboard polls those files and displays the seven ROS machine states and warning details. The Gazebo factory scene is currently static; ROS telemetry updates the dashboard cards, while machine poses and fault visuals are not driven inside Gazebo. Set `INDUS_TWIN_ROOT` explicitly if launching from another directory.
+
+On Research Runs, use a machine card's **Focus** button to move the open Gazebo camera to that named factory model. The camera action calls Gazebo's `/gui/move_to` service through `POST /api/gazebo/focus`; it needs the Gazebo GUI to be running in the same Gazebo transport partition.
+
+On the NVIDIA workstation used for this implementation, these renderer settings let Gazebo open its desktop window when the default EGL provider fails:
+
+```bash
+__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json \
+__GLX_VENDOR_LIBRARY_NAME=nvidia \
+QT_XCB_GL_INTEGRATION=xcb_glx \
+ros2 launch gazebo_factory_twin factory_system.launch.py
+```
+
+Use the graphics provider settings that match the desktop GPU on other machines.
 
 If `install/` does not exist after cloning the repository, build the workspace first:
 
@@ -697,6 +717,7 @@ INDUS_TWIN/
 │   ├── final_decision.py
 │   ├── flexibility.py
 │   ├── forecasting.py
+│   ├── health_score_fusion.py
 │   ├── maintenance.py
 │   ├── maintenance_event_manager.py
 │   ├── optimizer.py
@@ -710,6 +731,9 @@ INDUS_TWIN/
 │
 ├── config/
 │   └── scenarios.json
+│
+├── docs/
+│   └── machine_health_output_summary.md
 │
 ├── data/
 │   ├── 01_factory/
@@ -831,9 +855,9 @@ npm run dev -- --host 0.0.0.0
 cd ~/INDUS_TWIN
 
 source /opt/ros/jazzy/setup.bash
-source ~/INDUS_TWIN/install/setup.bash
+source install/setup.bash
 
-ros2 launch gazebo_factory_twin indus_twin.launch.py
+ros2 launch gazebo_factory_twin factory_system.launch.py
 ```
 
 ## Terminal 4 — Anomaly Injector
@@ -1026,6 +1050,8 @@ The project expects the following major runtime components:
 - FastAPI / Uvicorn
 - React
 - Vite
+- Recharts for dashboard time-series and analytics charts
+- lucide-react for dashboard icons, including the camera-focus control
 - Node.js / npm
 - Pandas
 - NumPy
@@ -1264,3 +1290,68 @@ FastAPI exposes the system to the dashboard.
 React provides the operator-facing interface.
 
 Together, these components form the INDUS_TWIN industrial energy digital-twin workflow.
+
+---
+
+# 26. Additive Research Simulation
+
+The `research_engine/` package adds a discrete-event production study around the existing seven-machine twin. The three CNCs are the only job-processing resources; utility and furnace assets remain utilities/process loads. Generated job, tool-life, setup, fault, maintenance, and energy values are labelled `SIMULATED` and do not represent measured machining.
+
+Create one isolated run. Each invocation receives a unique run ID and output directory:
+
+```bash
+cd ~/INDUS_TWIN
+source .venv/bin/activate
+python -m research_engine.simulation --scenario S7 --seed 41 --policy integrated
+```
+
+Scenario IDs S0–S9 are defined in `config/research_scenarios.json`. Run paired heuristic, ablation, and NSGA-II experiments with five independent seeds:
+
+```bash
+python -m research_engine.experiments --scenario S8 --seeds 11,22,33,44,55
+```
+
+The experiment command creates a new directory under `results/research/experiments/` and writes run logs, `comparison.csv`, `summary.csv`, `paired_tests.csv`, and the exact protocol. It does not replace earlier experiments. The existing OR-Tools optimizer remains the energy curtailment optimizer; it does not schedule jobs.
+
+Audit input CSVs without editing them:
+
+```bash
+python -m research_engine.data_audit
+```
+
+Additive header-only schemas live under `data/06_research/`. FastAPI exposes saved research data at `GET /api/research` and per-run event records at `GET /api/research/runs/{run_id}/events`. The dashboard's **Research Runs** page displays persisted simulation outputs, refreshes the API every four seconds, and plays the selected simulated CNC event trace at 60× speed. Pause/resume playback to inspect each machine's running, setup, maintenance and fault states; tool-life and simulated quality-defect warnings appear alongside the machine. The live trend plots running, maintenance and warning counts across the trace. The adjacent Live Factory Machine State cards display ongoing ROS virtual-factory telemetry from the logger CSVs. That telemetry is generated by the software twin and is not a physical sensor feed.
+
+The research discrete-event model is not coupled to physical cutting physics. ROS/Gazebo retains its current virtual factory telemetry and grid-stress workflow; schedule verification is a software constraint check over the discrete-event model.
+
+# 27. Machine Damage Diagnosis and Health Trend
+
+The Research Runs machine cards support a camera-to-diagnosis workflow:
+
+1. Select **Focus** to ask the running Gazebo GUI to move to that machine.
+2. Double-click the machine card, or select **Details**, to open the machine drawer.
+3. Review its current health, reported cause, evidence values, and score trend.
+
+The diagnosis panel uses the latest available telemetry and AI outputs. It can report a fault reason, anomaly detection reason, maintenance reason or trigger, fault code, anomaly type, and damage level. Supporting evidence includes vibration residual, vibration anomaly score, and fused health risk. If the input data has no specific cause, the panel says so; it does not invent a physical root cause.
+
+The 12-hour graph plots fused health risk, vibration anomaly, and maintenance probability. Points are peak scores in five-minute buckets so short alerts remain visible. The selected machine detail refreshes with the dashboard's four-second API polling. FastAPI serves the graph history from GET /api/machines/{machine_id}/dashboard?hours=12.
+
+The interaction and data flow are implemented in:
+
+- dashboard/frontend/src/App.jsx — Research Runs machine actions, diagnosis drawer, and Recharts graph.
+- dashboard/frontend/src/index.css — drawer and drilldown styling.
+- dashboard/backend/main.py — per-machine health history aggregation and dashboard API response.
+- ai_engine/machine_health_output.csv — generated fused machine-health scores.
+- docs/machine_health_output_summary.md — detailed data dictionary, run breakdown, score distribution, and caveats.
+
+## Tools Used for Machine Diagnosis
+
+| Tool | Use |
+|---|---|
+| ROS 2 Jazzy | Publishes factory machine telemetry and events. |
+| Gazebo | Displays the virtual factory and receives the camera move request. |
+| FastAPI | Provides the selected machine detail and health-history API. |
+| Python and pandas | Read the CSV output, filter the recent time window, and aggregate scores into five-minute buckets. |
+| React and Vite | Build and serve the dashboard interface. |
+| Recharts | Render the health, vibration-anomaly, and maintenance-risk trend. |
+| lucide-react | Render the machine camera and dashboard icons. |
+| CSV | Stores telemetry, model output, and machine history. |

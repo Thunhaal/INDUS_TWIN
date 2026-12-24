@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from typing import Optional
+import os
 import time
 import uuid
 import json
@@ -427,6 +428,61 @@ def _aggregate_machine_energy(
     grouped["energy_kwh"] = grouped["energy_kwh"].round(3)
     grouped = grouped.drop(columns=["bucket_timestamp"])
 
+    return dataframe_records(grouped)
+
+
+def _aggregate_machine_health_history(
+    df: pd.DataFrame,
+    machine_id: str,
+    hours: int,
+    reference_ts: Optional[float],
+):
+    """Return peak health-model scores in five-minute machine buckets."""
+    required = {
+        "machine_id",
+        "timestamp",
+        "fused_health_risk_score",
+        "vibration_anomaly_score",
+        "maintenance_probability",
+    }
+    if df.empty or not required.issubset(df.columns):
+        return []
+
+    result = df[df["machine_id"].astype(str) == str(machine_id)].copy()
+    if result.empty:
+        return []
+
+    result["timestamp"] = pd.to_numeric(result["timestamp"], errors="coerce")
+    result = result.dropna(subset=["timestamp"])
+    result = _filter_time_window_from_reference(result, hours, reference_ts)
+    if result.empty:
+        return []
+
+    score_columns = [
+        "fused_health_risk_score",
+        "vibration_anomaly_score",
+        "maintenance_probability",
+    ]
+    for column in score_columns:
+        result[column] = pd.to_numeric(result[column], errors="coerce").fillna(0.0)
+
+    result["bucket_timestamp"] = (result["timestamp"] // 300) * 300
+    grouped = (
+        result.groupby("bucket_timestamp", as_index=False)
+        .agg(
+            fused_health_risk_score=("fused_health_risk_score", "max"),
+            vibration_anomaly_score=("vibration_anomaly_score", "max"),
+            maintenance_probability=("maintenance_probability", "max"),
+        )
+        .sort_values("bucket_timestamp")
+    )
+    grouped["timestamp"] = grouped["bucket_timestamp"]
+    grouped["time_label"] = grouped["bucket_timestamp"].apply(
+        lambda value: pd.to_datetime(value, unit="s").strftime("%H:%M")
+    )
+    for column in score_columns:
+        grouped[column] = grouped[column].round(4)
+    grouped = grouped.drop(columns=["bucket_timestamp"])
     return dataframe_records(grouped)
 
 
@@ -1038,6 +1094,19 @@ def machines():
             "rpm",
             "production_rate",
             "units_produced",
+            "faulted",
+            "fault_code",
+            "fault_reason",
+            "fault_timestamp",
+            "maintenance_mode",
+            "maintenance_started_at",
+            "maintenance_required",
+            "anomaly",
+            "anomaly_type",
+            "anomaly_severity",
+            "anomaly_source",
+            "escalation_state",
+            "damage_level",
         ]
 
         columns = [
@@ -3080,10 +3149,19 @@ def machine_dashboard_detail(
             reference_ts,
         )
 
+    health_scores = read_csv_file(HEALTH_SCORE_FILE)
+    health_history = _aggregate_machine_health_history(
+        health_scores,
+        machine_id=machine_id,
+        hours=hours,
+        reference_ts=reference_ts,
+    )
+
     return {
         "machine": machine,
         "energy_history": history,
         "production_history": production_history,
+        "health_history": health_history,
         "quality_history": dataframe_records(quality_filtered),
         "efficiency": efficiency_analytics(
             hours=hours,
@@ -3185,10 +3263,12 @@ def _publish_ros_string(topic: str, payload: dict) -> dict:
     message_json = json.dumps(payload, separators=(",", ":"))
     ros_command = (
         "source /opt/ros/jazzy/setup.bash && "
-        "source ~/INDUS_TWIN/install/setup.bash 2>/dev/null || true; "
+        f"source {shlex.quote(str(PROJECT_ROOT / 'install' / 'setup.bash'))} 2>/dev/null || true; "
         f"ros2 topic pub --once {shlex.quote(topic)} std_msgs/msg/String "
         f"{shlex.quote('{data: ' + json.dumps(message_json) + '}')}"
     )
+    command_env = os.environ.copy()
+    command_env["INDUS_TWIN_ROOT"] = str(PROJECT_ROOT)
 
     try:
         completed = subprocess.run(
@@ -3197,6 +3277,7 @@ def _publish_ros_string(topic: str, payload: dict) -> dict:
             text=True,
             timeout=10,
             check=False,
+            env=command_env,
         )
     except subprocess.TimeoutExpired:
         raise HTTPException(
@@ -3695,4 +3776,86 @@ def what_if(request: WhatIfRequest):
             else "NO_SAFE_FLEXIBILITY_SELECTED"
         ),
         "apply_results": apply_results,
+    }
+
+
+# ============================================================
+# ADDITIVE RESEARCH RUNS
+# ============================================================
+
+from research_engine.api import research_snapshot, run_events
+
+
+@app.get("/api/research")
+def research_runs(limit: int = 10):
+    """Expose persisted simulation runs without changing operational APIs."""
+    return research_snapshot(limit=limit)
+
+
+@app.get("/api/research/runs/{run_id}/events")
+def research_run_events(run_id: str, limit: int = 100, event_type: Optional[str] = None):
+    rows = run_events(run_id, limit=limit, event_type=event_type)
+    if rows is None:
+        raise HTTPException(status_code=404, detail="Research run not found")
+    return {"run_id": run_id, "count": len(rows), "data": rows}
+
+
+class GazeboCameraFocusRequest(BaseModel):
+    machine_id: str
+
+
+@app.post("/api/gazebo/focus")
+def focus_gazebo_camera(request: GazeboCameraFocusRequest):
+    """Move the open Gazebo GUI camera to a known factory machine model."""
+    machine_id = request.machine_id.strip().upper()
+    valid_machine_ids = {
+        "CNC_01",
+        "CNC_02",
+        "CNC_03",
+        "COMP_01",
+        "PUMP_01",
+        "HVAC_01",
+        "FURNACE_01",
+    }
+    if machine_id not in valid_machine_ids:
+        raise HTTPException(status_code=404, detail="Gazebo machine model not found")
+
+    ros_setup = Path("/opt/ros/jazzy/setup.bash")
+    if not ros_setup.exists():
+        raise HTTPException(status_code=503, detail="ROS 2 Jazzy is not installed")
+
+    request_text = f'data: "{machine_id}"'
+    command = (
+        f"source {shlex.quote(str(ros_setup))} >/dev/null 2>&1 && "
+        "gz service -s /gui/move_to "
+        "--reqtype gz.msgs.StringMsg "
+        "--reptype gz.msgs.Boolean "
+        "--timeout 2000 --req "
+        f"{shlex.quote(request_text)}"
+    )
+    try:
+        result = subprocess.run(
+            ["bash", "-lc", command],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(
+            status_code=504,
+            detail="Gazebo camera service timed out",
+        ) from exc
+
+    response_text = (result.stdout or "").strip()
+    if result.returncode != 0:
+        detail = (result.stderr or response_text or "Gazebo camera service is unavailable").strip()
+        raise HTTPException(status_code=503, detail=detail[-500:])
+    if "data: false" in response_text.lower():
+        raise HTTPException(status_code=404, detail=f"Gazebo could not find model {machine_id}")
+
+    return {
+        "success": True,
+        "machine_id": machine_id,
+        "message": f"Gazebo camera focused on {machine_id}",
     }

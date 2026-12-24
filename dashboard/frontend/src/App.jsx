@@ -5,6 +5,7 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Bot,
+  Camera,
   CheckCircle2,
   ChevronRight,
   CircleDot,
@@ -15,6 +16,8 @@ import {
   HardHat,
   LayoutDashboard,
   Menu,
+  Pause,
+  Play,
   RefreshCw,
   Shield,
   SlidersHorizontal,
@@ -52,6 +55,7 @@ const NAV = [
   { id: "energy", label: "Energy & Grid", icon: Zap },
   { id: "analytics", label: "Production & AI", icon: Activity },
   { id: "maintenance", label: "Maintenance", icon: HardHat },
+  { id: "research", label: "Research Runs", icon: Gauge },
   { id: "scenarios", label: "What-If Simulator", icon: SlidersHorizontal },
 ];
 
@@ -114,8 +118,19 @@ function integer(value) {
   return Number.isFinite(n) ? Math.round(n).toLocaleString() : "—";
 }
 
+function flagOn(value) {
+  return value === true || value === 1 || ["TRUE", "1", "YES", "ON"].includes(String(value ?? "").trim().toUpperCase());
+}
+
 function clean(value) {
   return String(value ?? "UNKNOWN").replaceAll("_", " ").toUpperCase();
+}
+
+function meaningfulText(value) {
+  const text = String(value ?? "").trim();
+  return ["", "NORMAL", "NONE", "UNKNOWN", "N/A", "NULL"].includes(text.toUpperCase())
+    ? ""
+    : text.replaceAll("_", " ");
 }
 
 function timeLabel(timestamp) {
@@ -135,6 +150,76 @@ function stateClass(value) {
   return "normal";
 }
 
+const RESEARCH_MACHINES = ["CNC_01", "CNC_02", "CNC_03"];
+
+function traceTime(value) {
+  const time = Date.parse(value || "");
+  return Number.isFinite(time) ? time : null;
+}
+
+function machineTraceAt(events, time) {
+  return RESEARCH_MACHINES.map((machineId) => {
+    const rows = events.filter((event) => event.machine_id === machineId);
+    const at = (event, field = "simulation_time") => traceTime(event[field]);
+    const active = (event) => {
+      const start = at(event, "start_time") ?? at(event);
+      const end = at(event, "end_time");
+      return start != null && end != null && start <= time && time < end;
+    };
+    const activeMaintenance = rows.find((event) => event.event_type.includes("MAINTENANCE") && active(event));
+    const activeFault = rows.find((event) => event.event_type === "MACHINE_FAULT" && active(event));
+    const activeSetup = rows.find((event) =>
+      ["PRODUCT_CHANGEOVER", "TOOL_REPLACEMENT", "FIXTURE_CHANGE"].includes(event.event_type) && active(event));
+    const activeOperation = rows.some((start) => {
+      if (start.event_type !== "OPERATION_START" || at(start) == null || at(start) > time) return false;
+      const complete = rows.find((event) => event.event_type === "OPERATION_COMPLETE" && event.operation_id === start.operation_id);
+      return complete && at(complete) != null && at(complete) > time;
+    });
+    const seen = rows.filter((event) => at(event) != null && at(event) <= time);
+    const lastWarning = [...seen].reverse().find((event) => event.event_type === "TOOL_LIFE_WARNING");
+    const lastReplacement = [...seen].reverse().find((event) => event.event_type === "TOOL_REPLACEMENT");
+    const toolWarning = lastWarning && (!lastReplacement || at(lastWarning) > at(lastReplacement));
+    const qualityDefect = [...seen].reverse().find((event) => event.event_type === "QUALITY_DEFECT");
+    const warnings = [];
+    if (activeFault) warnings.push("MACHINE FAULT · HIGH");
+    if (toolWarning) warnings.push("TOOL LIFE · WARNING");
+    if (qualityDefect) warnings.push("QUALITY DEFECT · MEDIUM");
+    if (activeMaintenance && activeMaintenance.event_type === "CORRECTIVE_MAINTENANCE" && !activeFault) {
+      warnings.push("FAULT REPAIR · IN PROGRESS");
+    }
+    const status = activeMaintenance ? "MAINTENANCE"
+      : activeFault ? "FAULT"
+        : activeSetup ? "SETUP"
+          : activeOperation ? "RUNNING"
+            : warnings.length ? "WARNING" : "IDLE";
+    const currentOperation = activeOperation
+      ? rows.find((event) => event.event_type === "OPERATION_START" && at(event) <= time && rows.some((done) => done.event_type === "OPERATION_COMPLETE" && done.operation_id === event.operation_id && at(done) > time))
+      : null;
+    return {
+      machine_id: machineId,
+      status,
+      warning: warnings.join(" · "),
+      severity: activeFault ? "HIGH" : warnings.length ? "MEDIUM" : "NORMAL",
+      job_id: currentOperation?.job_id || activeMaintenance?.job_id || activeSetup?.job_id || "",
+    };
+  });
+}
+
+function researchTraceSeries(events, start, end) {
+  if (start == null || end == null) return [];
+  const pointCount = Math.max(2, Math.min(48, Math.ceil((end - start) / 120000)));
+  return Array.from({ length: pointCount }, (_, index) => {
+    const time = start + ((end - start) * index) / (pointCount - 1);
+    const machines = machineTraceAt(events, time);
+    return {
+      time: new Date(time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      running: machines.filter((machine) => machine.status === "RUNNING").length,
+      maintenance: machines.filter((machine) => machine.status === "MAINTENANCE").length,
+      warnings: machines.filter((machine) => machine.warning).length,
+    };
+  });
+}
+
 function healthClass(machine) {
   const fused = clean(machine?.fused_health_label).toUpperCase();
   const anomaly = clean(machine?.anomaly_type);
@@ -148,7 +233,7 @@ function Status({ value, compact = false }) {
   const status = clean(value);
   let type = "neutral";
   if (status.includes("NORMAL") || status.includes("LIVE") || status.includes("ONLINE") || status.includes("RUNNING") || status.includes("COMPLETED")) type = "green";
-  if (status.includes("REDUCED") || status.includes("STRESS") || status.includes("WARNING") || status.includes("ONGOING") || status.includes("MEDIUM")) type = "amber";
+  if (status.includes("REDUCED") || status.includes("STRESS") || status.includes("WARNING") || status.includes("ONGOING") || status.includes("MEDIUM") || status.includes("MAINTENANCE") || status.includes("SETUP")) type = "amber";
   if (status.includes("CRITICAL") || status.includes("FAULT") || status.includes("HIGH") || status.includes("INSUFFICIENT")) type = "red";
   return (
     <span className={`status ${type} ${compact ? "compact" : ""}`}>
@@ -257,6 +342,34 @@ function MachinePanel({ machine, detail, close }) {
     time: timeLabel(row.timestamp),
     rate: Number(row.production_rate ?? row.actual_units ?? 0),
   }));
+  const healthHistory = detail?.health_history || [];
+  const healthChart = healthHistory.map((row) => ({
+    time: row.time_label || timeLabel(row.timestamp),
+    healthRisk: Number(row.fused_health_risk_score || 0) * 100,
+    vibrationAnomaly: Number(row.vibration_anomaly_score || 0) * 100,
+    maintenanceRisk: Number(row.maintenance_probability || 0) * 100,
+  }));
+  const machineState = clean(machine.state);
+  const faulted = flagOn(machine.faulted) || machineState.includes("FAULT");
+  const anomalyType = clean(machine.anomaly_type || "NORMAL");
+  const anomalous = flagOn(machine.anomaly)
+    || (anomalyType !== "NORMAL" && anomalyType !== "NONE" && anomalyType !== "UNKNOWN");
+  const damageLevel = Number(machine.damage_level);
+  const maintenanceDue = flagOn(machine.maintenance_required);
+  const diagnosisStatus = faulted || damageLevel > 0
+    ? "DAMAGE REPORTED"
+    : anomalous
+      ? "ANOMALY DETECTED"
+      : maintenanceDue
+        ? "MAINTENANCE DUE"
+        : "NO ACTIVE DAMAGE";
+  const diagnosisCause = (faulted && meaningfulText(machine.fault_reason))
+    || (anomalous && meaningfulText(machine.detection_reason))
+    || meaningfulText(machine.maintenance_reason)
+    || (maintenanceDue && meaningfulText(machine.maintenance_trigger))
+    || (anomalous && meaningfulText(machine.anomaly_type))
+    || (faulted && meaningfulText(machine.fault_code))
+    || (damageLevel > 0 ? "Recorded damage level: " + number(damageLevel, 2) : "");
   return (
     <>
       <div className="drawer-backdrop" onClick={close} />
@@ -301,6 +414,44 @@ function MachinePanel({ machine, detail, close }) {
             <Signal label="MAINTENANCE RISK" value={`${number(Number(machine.maintenance_risk || 0) * 100, 1)} %`} />
             <Signal label="REASON" value={clean(machine.maintenance_reason || "NORMAL")} />
           </div>
+        </section>
+
+        <section className="drawer-section">
+          <div className="drawer-title"><span>DAMAGE / CAUSE DIAGNOSIS</span><Status value={diagnosisStatus} compact /></div>
+          <div className={"diagnosis-cause " + (faulted || damageLevel > 0 ? "critical" : anomalous || maintenanceDue ? "warning" : "normal")}>
+            <span>REPORTED CAUSE</span>
+            <strong>{diagnosisCause || "No specific damage cause is reported by the latest machine telemetry."}</strong>
+            <small>Based on the current fault, anomaly and maintenance signals.</small>
+          </div>
+          <div className="diagnosis-evidence">
+            <Telemetry label="DAMAGE LEVEL" value={Number.isFinite(damageLevel) ? number(damageLevel, 2) : "—"} />
+            <Telemetry label="FAULT CODE" value={meaningfulText(machine.fault_code) || "NONE"} />
+            <Telemetry label="ANOMALY TYPE" value={meaningfulText(machine.anomaly_type) || "NORMAL"} />
+            <Telemetry label="VIBRATION RESIDUAL" value={number(machine.vibration_residual_mm_s, 3) + " mm/s"} />
+            <Telemetry label="ANOMALY SCORE" value={number(Number(machine.vibration_anomaly_score || 0) * 100, 1) + " %"} />
+            <Telemetry label="HEALTH RISK" value={number(Number(machine.fused_health_risk_score || 0) * 100, 1) + " %"} />
+          </div>
+        </section>
+
+        <section className="drawer-section">
+          <div className="drawer-title"><span>HEALTH SIGNAL TREND · 12H</span><Activity size={14} /></div>
+          <div className="mini-note">Peak model scores in 5-minute buckets</div>
+          <ChartFrame className="drawer-chart">
+            {healthChart.length ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={healthChart}>
+                  <CartesianGrid vertical={false} stroke="var(--line)" strokeDasharray="3 5" />
+                  <XAxis dataKey="time" tickLine={false} axisLine={false} tick={{ fill: "var(--muted)", fontSize: 9 }} minTickGap={22} />
+                  <YAxis domain={[0, 100]} tickLine={false} axisLine={false} tick={{ fill: "var(--muted)", fontSize: 9 }} width={38} />
+                  <Tooltip contentStyle={tooltipStyle} formatter={(value, name) => [number(value, 1) + " %", clean(name)]} />
+                  <Legend wrapperStyle={{ fontSize: 8, color: "var(--muted)" }} />
+                  <Line type="monotone" dataKey="healthRisk" name="Health risk" stroke="var(--red)" strokeWidth={2} dot={false} />
+                  <Line type="monotone" dataKey="vibrationAnomaly" name="Vibration anomaly" stroke="var(--amber)" strokeWidth={1.8} dot={false} />
+                  <Line type="monotone" dataKey="maintenanceRisk" name="Maintenance risk" stroke="var(--cyan)" strokeWidth={1.8} dot={false} />
+                </LineChart>
+              </ResponsiveContainer>
+            ) : <EmptyState text="Waiting for machine health history" />}
+          </ChartFrame>
         </section>
 
         <section className="drawer-section">
@@ -1358,6 +1509,212 @@ function ScenariosPage({ data, controlStatus, onScenario, busyScenario, message 
   );
 }
 
+function ResearchPage({ research, factoryData, onRefresh, onSelectMachine }) {
+  const latest = research?.latest_run;
+  const runs = research?.runs || [];
+  const events = research?.events || [];
+  const machineOee = latest?.machine_oee || {};
+  const rosMachines = factoryData?.machines?.machines || [];
+  const [playing, setPlaying] = useState(true);
+  const [playheadMs, setPlayheadMs] = useState(null);
+  const [cameraBusy, setCameraBusy] = useState("");
+  const [cameraFeedback, setCameraFeedback] = useState(null);
+  const traceTimes = events.map((event) => traceTime(event.simulation_time)).filter((time) => time != null);
+  const traceStart = traceTimes.length ? Math.min(...traceTimes) : null;
+  const traceEnd = traceTimes.length ? Math.max(...traceTimes) : null;
+  const attentionTimes = events.flatMap((event) => {
+    const attention = event.event_type === "QUALITY_DEFECT" || event.event_type === "TOOL_LIFE_WARNING" || event.event_type === "MACHINE_FAULT" || event.event_type.includes("MAINTENANCE");
+    const time = traceTime(event.start_time) ?? traceTime(event.simulation_time);
+    return attention && time != null ? [time] : [];
+  });
+  const playbackStart = attentionTimes.length ? Math.min(...attentionTimes) : traceStart;
+  const traceSeries = useMemo(() => researchTraceSeries(events, traceStart, traceEnd), [events, traceStart, traceEnd]);
+  const effectivePlayhead = playheadMs ?? traceStart;
+  const liveMachines = effectivePlayhead == null ? [] : machineTraceAt(events, effectivePlayhead);
+  const syncTime = research?.synced_at_utc ? new Date(research.synced_at_utc).toLocaleTimeString() : "Waiting";
+
+  function openMachineDetails(machineId) {
+    const machine = rosMachines.find((item) => item.machine_id === machineId);
+    onSelectMachine?.(machine || { machine_id: machineId });
+  }
+
+  async function focusGazeboMachine(machineId) {
+    setCameraBusy(machineId);
+    setCameraFeedback(null);
+    try {
+      const response = await fetch(`${API}/api/gazebo/focus`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ machine_id: machineId }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || `HTTP ${response.status}`);
+      setCameraFeedback({ kind: "success", text: result.message || `Gazebo camera focused on ${machineId}` });
+    } catch (error) {
+      setCameraFeedback({ kind: "error", text: error.message || `Could not focus Gazebo on ${machineId}` });
+    } finally {
+      setCameraBusy("");
+    }
+  }
+
+  useEffect(() => {
+    if (traceStart == null) return;
+    setPlayheadMs(playbackStart ?? traceStart);
+    setPlaying(true);
+  }, [latest?.run_id, traceStart, playbackStart]);
+
+  useEffect(() => {
+    if (!playing || traceStart == null || traceEnd == null || traceEnd <= traceStart) return undefined;
+    const timer = setInterval(() => {
+      setPlayheadMs((current) => {
+        const next = (current ?? traceStart) + 60000;
+        return next >= traceEnd ? traceStart : next;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [playing, traceStart, traceEnd]);
+
+  const traceProgress = traceStart == null || traceEnd == null || traceEnd === traceStart
+    ? 0
+    : Math.max(0, Math.min(100, ((effectivePlayhead - traceStart) / (traceEnd - traceStart)) * 100));
+
+  return (
+    <div className="content">
+      <SectionTitle
+        eyebrow="REPRODUCIBLE SIMULATION OUTPUTS"
+        title="Research Runs"
+        text="Job, changeover, maintenance and grid results from persisted research simulations. Every run shown here is labelled SIMULATED."
+        right={<Status value={research?.available ? "SIMULATED DATA" : "NO RESEARCH RUNS"} />}
+      />
+      {latest ? (
+        <>
+          <div className="research-live-toolbar">
+            <div className="research-live-copy"><span className="research-live-dot" /> <strong>LIVE SIMULATION SYNC</strong><span>API refreshed {syncTime} · simulation trace playback at 60×</span></div>
+            <div className="research-live-actions">
+              <button type="button" onClick={() => setPlaying((value) => !value)}>{playing ? <Pause size={12} /> : <Play size={12} />}{playing ? "Pause trace" : "Resume trace"}</button>
+              <button type="button" onClick={onRefresh}><RefreshCw size={12} />Sync now</button>
+            </div>
+          </div>
+          <div className="metrics">
+            <Metric label="MAKESPAN" value={number(latest.makespan_s / 60, 1)} unit="min" detail={`${latest.scenario_id} · seed ${latest.random_seed}`} icon={TimerReset} tone="cyan" />
+            <Metric label="THROUGHPUT" value={integer(latest.throughput_units)} unit="units" detail={`${integer(latest.good_units)} good · ${integer(latest.rejected_units)} rejected`} icon={Gauge} tone="green" />
+            <Metric label="FACTORY OEE" value={number(Number(latest.factory_oee || 0) * 100, 1)} unit="%" detail="Computed from simulated CNC job traces" icon={Activity} />
+            <Metric label="ENERGY" value={number(latest.energy_kwh, 2)} unit="kWh" detail={`Peak ${number(latest.peak_demand_kw, 1)} kW`} icon={Zap} tone="cyan" />
+          </div>
+          <section className="panel research-live-panel">
+            <div className="panel-head"><div><div className="eyebrow">ROS 2 / GAZEBO FACTORY · CSV TELEMETRY SYNC</div><h2>Live Factory Machine State</h2></div><Status value={rosMachines.length ? "ROS SNAPSHOT" : "WAITING FOR ROS"} compact /></div>
+            {rosMachines.length ? (
+              <div className="research-machine-grid">
+                {rosMachines.map((machine) => {
+                  const timestamp = Number(machine.timestamp);
+                  const fresh = Number.isFinite(timestamp) && Date.now() / 1000 - timestamp < 30 && Date.now() / 1000 >= timestamp - 5;
+                  const state = clean(machine.state || "UNKNOWN");
+                  const faulted = flagOn(machine.faulted) || state.includes("FAULT");
+                  const maintenance = flagOn(machine.maintenance_mode) || state.includes("MAINTENANCE");
+                  const maintenanceRequired = flagOn(machine.maintenance_required);
+                  const status = !fresh ? "STALE" : faulted ? "FAULT" : maintenance ? "MAINTENANCE" : maintenanceRequired ? "MAINTENANCE DUE" : state;
+                  const anomaly = clean(machine.anomaly_type || "NORMAL");
+                  const healthLabel = clean(machine.fused_health_label || machine.maintenance_label || "NORMAL");
+                  const alert = faulted
+                    ? machine.fault_reason || machine.fault_code
+                      ? clean(machine.fault_reason || machine.fault_code)
+                      : "MACHINE FAULT · HIGH"
+                    : maintenanceRequired
+                      ? `MAINTENANCE REQUIRED · ${healthLabel}`
+                      : flagOn(machine.anomaly) || (anomaly !== "NORMAL" && anomaly !== "UNKNOWN")
+                        ? `${anomaly} · ${clean(machine.anomaly_severity || machine.severity || "WARNING")}`
+                        : healthLabel === "HIGH" || healthLabel === "CRITICAL" || healthLabel === "MEDIUM"
+                          ? `MACHINE HEALTH · ${healthLabel}` : "";
+                  const warning = alert || (!fresh ? "Waiting for recent ROS telemetry" : maintenance ? "Maintenance in progress" : "Healthy · no active fault or defect warning");
+                  const warningClass = alert || !fresh ? "active" : maintenance ? "notice" : "clear";
+                  const warningTitle = alert ? "DEFECT / WARNING" : !fresh ? "ROS SYNC" : maintenance ? "MAINTENANCE" : "ROS HEALTH";
+                  return (
+                    <article className={"research-machine-card machine-inspectable " + (status === "FAULT" ? "critical" : maintenance || maintenanceRequired || alert ? "warning" : "")} key={machine.machine_id} onDoubleClick={() => openMachineDetails(machine.machine_id)} title="Double-click to open machine diagnosis and health graph">
+                      <div className="research-machine-top"><strong>{machine.machine_id}</strong><div className="research-machine-actions"><Status value={status} compact /><button className="research-focus-button" type="button" title={"Focus Gazebo camera on " + machine.machine_id} aria-label={"Focus Gazebo camera on " + machine.machine_id} disabled={cameraBusy === machine.machine_id} onClick={() => focusGazeboMachine(machine.machine_id)} onDoubleClick={(event) => event.stopPropagation()}><Camera size={12} />{cameraBusy === machine.machine_id ? "MOVING" : "FOCUS"}</button><button className="research-diagnose-button" type="button" onClick={() => openMachineDetails(machine.machine_id)} onDoubleClick={(event) => event.stopPropagation()}>DETAILS</button></div></div>
+                      <span className="research-machine-job">{fresh ? `ROS sample ${new Date(timestamp * 1000).toLocaleTimeString()}` : "No recent ROS sample"}</span>
+                      <div className={`research-defect ${warningClass}`}><AlertTriangle size={13} /><span><b>{warningTitle}</b>{warning}</span></div>
+                      <div className="research-ros-metrics"><span>POWER <b>{number(machine.power_kw, 1)} kW</b></span><span>LOAD <b>{number(machine.load_percent, 0)}%</b></span><span>VIBRATION <b>{number(machine.vibration_mm_s, 2)} mm/s</b></span></div>
+                    </article>
+                  );
+                })}
+              </div>
+            ) : <EmptyState text="Waiting for the ROS telemetry logger. Launch the combined Gazebo system to sync these seven machine states." />}
+            {cameraFeedback && <div className={`research-camera-feedback ${cameraFeedback.kind}`} role="status"><Camera size={13} />{cameraFeedback.text}</div>}
+          </section>
+          <section className="panel research-live-panel">
+            <div className="panel-head"><div><div className="eyebrow">SIMULATED CNC MACHINE STATE · {effectivePlayhead == null ? "NO TRACE" : new Date(effectivePlayhead).toISOString().replace("T", " ").replace(".000Z", " UTC")}</div><h2>Live Machine Conditions</h2></div><Status value={playing ? "PLAYBACK LIVE" : "PLAYBACK PAUSED"} compact /></div>
+            <div className="research-trace-progress"><i style={{ width: `${traceProgress}%` }} /></div>
+            <div className="research-machine-grid">
+              {liveMachines.map((machine) => (
+                <article className={"research-machine-card machine-inspectable " + (machine.status === "MAINTENANCE" || machine.status === "WARNING" ? "warning" : machine.status === "FAULT" ? "critical" : "")} key={machine.machine_id} onDoubleClick={() => openMachineDetails(machine.machine_id)} title="Double-click to open machine diagnosis and health graph">
+                  <div className="research-machine-top"><strong>{machine.machine_id}</strong><div className="research-machine-actions"><Status value={machine.status} compact /><button className="research-focus-button" type="button" title={"Focus Gazebo camera on " + machine.machine_id} aria-label={"Focus Gazebo camera on " + machine.machine_id} disabled={cameraBusy === machine.machine_id} onClick={() => focusGazeboMachine(machine.machine_id)} onDoubleClick={(event) => event.stopPropagation()}><Camera size={12} />{cameraBusy === machine.machine_id ? "MOVING" : "FOCUS"}</button><button className="research-diagnose-button" type="button" onClick={() => openMachineDetails(machine.machine_id)} onDoubleClick={(event) => event.stopPropagation()}>DETAILS</button></div></div>
+                  <span className="research-machine-job">{machine.job_id ? `JOB ${machine.job_id}` : "No active job"}</span>
+                  <div className={`research-defect ${machine.warning ? "active" : "clear"}`}><AlertTriangle size={13} /><span><b>{machine.warning ? "DEFECT / WARNING" : "DEFECT STATUS"}</b>{machine.warning || "No active defect warning"}</span></div>
+                </article>
+              ))}
+            </div>
+            <div className="panel-head research-trend-head"><div><div className="eyebrow">LIVE EVENT TRACE</div><h2>Running, Maintenance and Defect Warnings</h2></div><span className="small-help">CNC machines in each state at simulation time</span></div>
+            <ChartFrame className="research-live-chart">
+              {traceSeries.length ? (
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart data={traceSeries}>
+                    <CartesianGrid vertical={false} stroke="var(--line)" strokeDasharray="3 5" />
+                    <XAxis dataKey="time" tickLine={false} axisLine={false} tick={{ fill: "var(--muted)", fontSize: 9 }} minTickGap={28} />
+                    <YAxis allowDecimals={false} domain={[0, 3]} tickLine={false} axisLine={false} tick={{ fill: "var(--muted)", fontSize: 9 }} width={30} />
+                    <Tooltip contentStyle={tooltipStyle} formatter={(value, name) => [integer(value), clean(name)]} />
+                    <Legend wrapperStyle={{ fontSize: 9, color: "var(--muted)" }} />
+                    <Line type="stepAfter" dataKey="running" name="Running" stroke="var(--green)" strokeWidth={2} dot={false} />
+                    <Line type="stepAfter" dataKey="maintenance" name="Maintenance" stroke="var(--amber)" strokeWidth={2} dot={false} />
+                    <Line type="stepAfter" dataKey="warnings" name="Defect warnings" stroke="var(--red)" strokeWidth={2} dot={false} />
+                  </LineChart>
+                </ResponsiveContainer>
+              ) : <EmptyState text="Waiting for simulation events" />}
+            </ChartFrame>
+          </section>
+          <div className="two-column-grid">
+            <section className="panel">
+              <div className="panel-head"><div><div className="eyebrow">LATEST VERIFIED RUN</div><h2>{latest.run_id}</h2></div><Status value={latest.schedule_verified ? "SCHEDULE VERIFIED" : "UNVERIFIED"} compact /></div>
+              <div className="research-detail-grid">
+                <DataKpi label="SCENARIO" value={latest.scenario_type || latest.scenario_id} />
+                <DataKpi label="POLICY" value={clean(latest.scheduling_policy)} />
+                <DataKpi label="SETUP TIME" value={`${number(latest.setup_time_s, 0)} s`} />
+                <DataKpi label="TOOL REPLACEMENTS" value={integer(latest.tool_replacements)} />
+                <DataKpi label="MAINTENANCE" value={integer(latest.maintenance_actions)} />
+                <DataKpi label="GRID SHORTFALL" value={`${number(latest.grid_shortfall_kw, 2)} kW`} />
+              </div>
+              <div className="mini-note" style={{ padding: "10px 16px 15px" }}>Machine OEE: {Object.entries(machineOee).map(([machineId, row]) => `${machineId} ${number(Number(row.oee || 0) * 100, 1)}%`).join(" · ")}</div>
+            </section>
+            <section className="panel">
+              <div className="panel-head"><div><div className="eyebrow">CHRONOLOGICAL EVENT TRACE</div><h2>Latest Run Events</h2></div><Activity size={16} /></div>
+              {events.length ? events.slice(-16).reverse().map((event, index) => (
+                <div className="research-event-row" key={`${event.event_id || event.event_type}-${index}`}>
+                  <div><strong>{clean(event.event_type)}</strong><span>{event.machine_id || event.scenario_id || "FACTORY"} · {event.job_id || event.cause_code || ""}</span></div>
+                  <small>{String(event.simulation_time || "").replace("T", " ").replace("Z", " UTC")}</small>
+                </div>
+              )) : <EmptyState text="No event log is available for this run" />}
+            </section>
+          </div>
+          <section className="panel" style={{ marginTop: 11 }}>
+            <div className="panel-head"><div><div className="eyebrow">PERSISTED OUTPUTS</div><h2>Recent Runs</h2></div><span className="count-badge">{research?.run_count || runs.length}</span></div>
+            <div className="research-run-head"><span>RUN / SCENARIO</span><span>POLICY</span><span>MAKESPAN</span><span>OEE</span><span>ENERGY</span></div>
+            {runs.map((run) => (
+              <div className="research-run-row" key={run.run_id}>
+                <div><strong>{run.run_id}</strong><span>{run.scenario_type} · seed {run.random_seed} · {run.provenance}</span></div>
+                <span>{clean(run.scheduling_policy)}</span>
+                <span>{number(run.makespan_s / 60, 1)} min</span>
+                <span>{number(Number(run.factory_oee || 0) * 100, 1)}%</span>
+                <span>{number(run.energy_kwh, 2)} kWh</span>
+              </div>
+            ))}
+          </section>
+        </>
+      ) : (
+        <section className="panel"><EmptyState text="No research run has been generated yet. Run a scenario with python -m research_engine.simulation." /></section>
+      )}
+    </div>
+  );
+}
+
 function App() {
   const [page, setPage] = useState(() => {
     const requestedPage = new URLSearchParams(window.location.search).get("page");
@@ -1369,6 +1726,7 @@ function App() {
   const [production, setProduction] = useState(null);
   const [efficiency, setEfficiency] = useState(null);
   const [controlStatus, setControlStatus] = useState(null);
+  const [research, setResearch] = useState(null);
   const [selectedMachine, setSelectedMachine] = useState(null);
   const [machineDetail, setMachineDetail] = useState(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -1396,13 +1754,14 @@ function App() {
   }
 
   async function loadData() {
-    const [dashboard, e12, e24, prod, eff, controls] = await Promise.all([
+    const [dashboard, e12, e24, prod, eff, controls, researchRuns] = await Promise.all([
       getJson("/api/dashboard"),
       getJson("/api/analytics/energy?hours=12", { history: [], latest_machine_power: [] }),
       getJson("/api/analytics/energy?hours=24", { history: [], latest_machine_power: [] }),
       getJson("/api/analytics/production?hours=12", null),
       getJson("/api/analytics/efficiency?hours=12", null),
       getJson("/api/control/status", { active_controls: [], active_control_count: 0 }),
+      getJson("/api/research?limit=8", { available: false, runs: [], events: [] }),
     ]);
     if (dashboard) setData((current) => ({ ...dashboard, control: controls || current?.control }));
     setEnergy12(e12);
@@ -1410,6 +1769,7 @@ function App() {
     setProduction(prod);
     setEfficiency(eff);
     setControlStatus(controls);
+    setResearch(researchRuns);
     setLastUpdate(new Date());
 
     if (selectedMachine?.machine_id) {
@@ -1528,6 +1888,7 @@ function App() {
             {page === "energy" && <EnergyPage data={{ ...data, control: controlStatus }} energy={energy} energyRange={energyRange} setEnergyRange={setEnergyRange} />}
             {page === "analytics" && <AnalyticsPage data={data} production={production} efficiency={efficiency} energyRange={energyRange} setEnergyRange={setEnergyRange} energy={energy} />}
             {page === "maintenance" && <MaintenancePage data={data} refresh={loadData} />}
+            {page === "research" && <ResearchPage research={research} factoryData={data} onRefresh={loadData} onSelectMachine={setSelectedMachine} />}
             {page === "scenarios" && <ScenariosPage data={data} controlStatus={controlStatus} onScenario={runScenario} busyScenario={scenarioBusy} message={scenarioMessage} />}
           </>
         )}
